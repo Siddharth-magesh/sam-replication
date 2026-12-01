@@ -1,1 +1,11 @@
 **/BUILD
+.runtime/
+.venv-sam/
+data/
+results/hypothesis*/
+results/hypothesis*.zip*
+results/colab-smoke*/
+results/colab-smoke*.zip*
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
