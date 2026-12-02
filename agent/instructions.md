@@ -12,7 +12,7 @@ Use Python 3.8.20, JAX 0.2.6, CUDA jaxlib 0.1.57+cuda110, Flax 0.2.2, TensorFlow
 
 Use the unchanged authors' WRN-28-10, Nesterov momentum 0.9, LR 0.1 with cosine decay, L2 0.0005 on all trainable parameters in both losses, and norm clipping at 5 after averaging. Eight local batches of 32 give batch 256. The new runner evaluates groups sequentially with `lax.scan` to bound activation memory; it retains separate first-pass BatchNorm states and averages them for evaluation. Both passes start from the same incoming state. The HVP is at original weights with its projected direction held constant. Zero base gradient means zero perturbation/correction; non-finite values fail visibly. No denominator stabilizer changes the normalized perturbation.
 
-The fixed stratified split defaults to 45,000/5,000, split seed 2026. Normalization uses only the training subset. Reflection padding, crop and flip use saved epoch-seeded NumPy randomness; this is a reproducible adaptation of the original augmentation, not a bitwise reproduction of its stateful TensorFlow stream. Drop the training remainder, mask evaluation padding, and save indices and normalization. Pilot seed 0 evaluates both methods at radii 0.01, 0.025, 0.05, 0.1. Selection uses final-epoch validation error, then validation loss, then smaller radius. Confirmation uses fresh paired seeds 1, 2, 3, with shared and selected radii deduplicated. Do not read official test examples during pilot/smoke. `freeze` locks selection before `confirm` can evaluate test data. Smoke results cannot unlock confirmation.
+The fixed stratified split defaults to 45,000/5,000, split seed 2026. Normalization uses only the training subset. Reflection padding, crop and flip use saved epoch-seeded NumPy randomness; this is a reproducible adaptation of the original augmentation, not a bitwise reproduction of its stateful TensorFlow stream. Drop the training remainder, mask evaluation padding, and save indices and normalization. Pilot seed 0 evaluates both methods at radii 0.01, 0.05, 0.1. Selection uses final-epoch validation error, then validation loss, then smaller radius. Confirmation uses fresh paired seeds 1, 2, 3, with shared and selected radii deduplicated. Do not read official test examples during pilot/smoke. `freeze` locks selection before `confirm` can evaluate test data. Smoke results cannot unlock confirmation.
 
 ## Run on the prepared Linux GPU host
 
@@ -20,14 +20,14 @@ From `/workspace/sam-replication`, create a tmux session, then run:
 
 ```bash
 python3 scripts/setup_legacy.py
-bash scripts/run_hypothesis.sh pilot --output results/hypothesis
+bash scripts/run_hypothesis.sh all --output results/hypothesis-budget48
 ```
 
-After reviewing the complete pilot, freeze and confirm:
+The `all` command already freezes and confirms automatically. For a manually staged pilot, use these commands within the same saved deadline:
 
 ```bash
-bash scripts/run_hypothesis.sh freeze --output results/hypothesis
-bash scripts/run_hypothesis.sh confirm --output results/hypothesis
+bash scripts/run_hypothesis.sh freeze --output results/hypothesis-budget48
+bash scripts/run_hypothesis.sh confirm --output results/hypothesis-budget48
 ```
 
 The same command resumes an incomplete run and skips complete ones. Code, configuration, package, split, and runtime mismatches refuse reuse. Use a fresh output directory for changed protocols. SIGINT/SIGTERM request a checkpoint at the next training boundary; a killed process resumes from its last periodic checkpoint. tmux protects disconnects, not machine shutdown. Do not change files while a study is running. The main protocol targets A100 40 GB; the smoke notebook uses the full model and batch on a smaller training subset and does not promise compatibility with all GPUs.
@@ -39,3 +39,11 @@ The same command resumes an incomplete run and skips complete ones. Code, config
 Diagnostics use the same checkpoint and local batches for both raw directions, plus common-buffer post-clipping optimizer comparisons. They also record relative L2 agreement between HVP assembly and direct differentiation, and between the standard gradient and explicit stop-gradient differentiation, on the first real diagnostic sub-batch. Inspect these agreement values in Colab before research training; no toy or unit-test files are added. Radius sweeps report correction norms and ratios, cosines (null if undefined), perpendicular ratios, criterion/data loss increases, and Taylor residuals. Common-radius evaluation-mode projected ascent includes zero perturbation and is a lower-bound estimate. Reorthogonalized Lanczos gives approximate Ritz values, not certified eigenvalues. Train-eval and validation losses share preprocessing and mode. Confirmatory CSVs retain every seed; paired Student-t intervals are produced only for the complete prespecified seed set.
 
 Reports contain CSV tables and PNG/PDF learning, radius, alignment, and sharpness plots. `results/hypothesis-report.zip` is automatically refreshed after each command with SHA-256 checksums; it excludes large `.msgpack` checkpoints. For a full downloadable backup use `bash scripts/run_hypothesis.sh bundle --output results/hypothesis --include-checkpoints`. Preserve full checkpoints on the remote disk until the report and any needed model backups have been retrieved. To refresh plots, run `bash scripts/run_hypothesis.sh report --output results/hypothesis`. No remote resource management is performed by these scripts.
+
+## 50-hour allocation
+
+Default study: two epochs per run, three radii (0.01, 0.05, 0.1), pilot seed 0 and paired confirmation seeds 1/2/3. Preserve all 45,000 training examples, full validation/test sets, batch 256 with eight groups of 32, float32 and the original gradient formulas. Cosine decay spans two epochs in every run. This is early-training evidence, not a converged reproduction. Worst case: 6 pilot plus 12 confirmation runs, approximately 35.2 training hours; allow 40-46 hours overall. Diagnostics retain the full radius sweep, ascent and Lanczos settings at epochs one and two.
+
+The `all` phase finishes the pilot, freezes validation-only radius choices automatically, and confirms them. A persisted 48-hour elapsed-wall deadline begins at study creation, includes idle time, and never resets on resume. The supervisor requests a checkpoint at the deadline and kills the worker after a 120-second grace period if needed. A stopped study is incomplete, never a positive or negative hypothesis finding. No automatic machine shutdown is performed. Use a fresh output directory, and do not start a second directory to circumvent the allocation.
+
+Augmentation is vectorized but must remain bitwise equivalent to the previous seeded crop/flip implementation. Diagnostic relative-L2 derivative discrepancies must be finite and <= 0.001 (a numerical check, not a hypothesis acceptance threshold). Existing smoke discrepancies range from 8.81e-6 to 3.64e-4; explicit stop-gradient agreement is exact.

@@ -5,6 +5,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 from .artifacts import (ROOT, append_json, bundle, digest, file_hash, git_info, now, read_json,
@@ -29,7 +30,8 @@ def validate(config):
         raise ValueError('Validation size must be a multiple of ten below 50,000.')
     if not 0 <= config['momentum'] < 1 or not 0 <= config['weight_decay']:
         raise ValueError('Invalid momentum or weight decay.')
-    for name in ('learning_rate', 'clip_norm', 'diagnostic_tau', 'sharpness_radius'):
+    for name in ('learning_rate', 'clip_norm', 'diagnostic_tau', 'sharpness_radius',
+                 'budget_hours', 'derivative_tolerance'):
         if not math.isfinite(config[name]) or config[name] <= 0:
             raise ValueError('Invalid ' + name)
     for name in ('radii', 'diagnostic_radii'):
@@ -77,14 +79,16 @@ def initialize_study(args):
         protocol = read_json(path)
         if protocol['sources'] != current_sources:
             raise RuntimeError('Code changed since this study was created. Use a new output directory.')
-        if args.phase in ('pilot', 'smoke') and (config != protocol['config'] or
+        if args.phase in ('all', 'pilot', 'smoke') and (config != protocol['config'] or
                                                protocol['smoke'] != (args.phase == 'smoke')):
             raise RuntimeError('Configuration changed; use a new study directory.')
         return protocol
-    if args.phase not in ('pilot', 'smoke'):
+    if args.phase not in ('all', 'pilot', 'smoke'):
         raise RuntimeError('Start the pilot before freezing or confirming.')
     output.mkdir(parents=True, exist_ok=True)
-    protocol = dict(schema_version=1, created=now(), config=config, sources=current_sources,
+    protocol = dict(schema_version=2, created=now(), config=config, sources=current_sources,
+        deadline_unix=time.time() + 3600 * config['budget_hours'],
+        scope='Short-horizon radius calibration; not a converged generalization replication.',
         smoke=args.phase == 'smoke', selection_rule=['final validation error', 'final validation loss', 'smaller rho'],
         incomplete_batch='drop training remainder, mask evaluation padding',
         numerical_failure='stop study; no exclusion or automatic fallback', git=git_info())
@@ -149,15 +153,29 @@ def launch(args, protocol):
         if (run / 'status.json').exists() and read_json(run / 'status.json')['status'] == 'complete':
             print('Skipping complete run:', name, flush=True)
             continue
+        remaining = protocol['deadline_unix'] - time.time()
+        if remaining <= 0:
+            raise RuntimeError('Study wall-clock budget exhausted; completed results are retained.')
         command = [sys.executable, '-u', '-m', 'experiments.sam_hypothesis.worker',
             '--output', str(output), '--data-dir', args.data_dir, '--run-id', name,
             '--phase', args.phase, '--method', method, '--rho', str(rho), '--seed', str(seed)]
         append_json(output / 'events.jsonl', dict(time=now(), event='launch', run=name, command=command))
-        print('Starting:', name, flush=True)
+        print('Starting: %s (%.2f hours until study deadline)' % (name, remaining / 3600), flush=True)
         started = time.perf_counter()
         with (run / 'console.log').open('a', encoding='utf-8') as log:
             process = subprocess.Popen(command, cwd=str(ROOT), stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, text=True, bufsize=1, start_new_session=True)
+            def terminate_group(sig):
+                if process.poll() is None:
+                    try:
+                        os.killpg(process.pid, sig)
+                    except ProcessLookupError:
+                        pass
+            timers = [threading.Timer(remaining, terminate_group, (signal.SIGTERM,)),
+                      threading.Timer(remaining + 120, terminate_group, (signal.SIGKILL,))]
+            for timer in timers:
+                timer.daemon = True
+                timer.start()
             def stop(signum, frame):
                 if process.poll() is None:
                     os.killpg(process.pid, signal.SIGTERM)
@@ -169,9 +187,15 @@ def launch(args, protocol):
                     log.flush()
                 code = process.wait()
             finally:
+                for timer in timers:
+                    timer.cancel()
                 if process.poll() is None:
-                    os.killpg(process.pid, signal.SIGTERM)
-                    process.wait()
+                    terminate_group(signal.SIGTERM)
+                    try:
+                        process.wait(timeout=120)
+                    except subprocess.TimeoutExpired:
+                        terminate_group(signal.SIGKILL)
+                        process.wait()
                 for sig, handler in old.items():
                     signal.signal(sig, handler)
         append_json(output / 'events.jsonl', dict(time=now(), event='exit', run=name, returncode=code,
@@ -187,7 +211,7 @@ def launch(args, protocol):
 
 def main():
     parser = argparse.ArgumentParser(description='Controlled legacy-JAX SAM radius experiment.')
-    parser.add_argument('phase', choices=['pilot', 'freeze', 'confirm', 'smoke', 'report', 'bundle'])
+    parser.add_argument('phase', choices=['all', 'pilot', 'freeze', 'confirm', 'smoke', 'report', 'bundle'])
     parser.add_argument('--output', default='results/hypothesis')
     parser.add_argument('--data-dir', default=os.environ.get('TFDS_DATA_DIR', 'data/tensorflow_datasets'))
     parser.add_argument('--config', default=str(Path(__file__).with_name('config.json')))
@@ -208,7 +232,13 @@ def main():
             return
         protocol = initialize_study(args)
         try:
-            if args.phase == 'freeze':
+            if args.phase == 'all':
+                args.phase = 'pilot'
+                launch(args, protocol)
+                print(freeze(output, protocol), flush=True)
+                args.phase = 'confirm'
+                launch(args, protocol)
+            elif args.phase == 'freeze':
                 print(freeze(output, protocol))
             else:
                 launch(args, protocol)

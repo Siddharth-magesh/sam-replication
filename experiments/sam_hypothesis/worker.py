@@ -226,7 +226,7 @@ def execute(args, run, sampler, stop_requested):
                 training_step_seconds=sum(r['step_seconds'] for r in records),
                 steady_step_seconds_mean=float(np.mean(steady)) if steady else None,
                 evaluation_seconds=elapsed_eval)
-            if (epoch + 1) % config['diagnostic_every'] == 0 or epoch + 1 == config['epochs']:
+            if epoch == 0 or (epoch + 1) % config['diagnostic_every'] == 0 or epoch + 1 == config['epochs']:
                 sampler.phase = 'diagnostics'
                 selected = split['diagnostic']
                 diagnostics = diagnostic_suite(module, optimizer, states,

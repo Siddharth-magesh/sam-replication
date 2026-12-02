@@ -82,6 +82,10 @@ def diagnostic_suite(module, optimizer, states, images, labels, config, seed, ep
                                                first_key, np.float32(train_rho)))
     aggregate['chain_rule_agreement_relative_l2'] = float(norm(add(direct, scale(add(adv, correction), -1)))) / max(float(norm(direct)), tau)
     aggregate['stop_gradient_agreement_relative_l2'] = float(norm(add(stopped, scale(adv, -1)))) / max(float(norm(adv)), tau)
+    for name in ('chain_rule_agreement_relative_l2', 'stop_gradient_agreement_relative_l2'):
+        if not np.isfinite(aggregate[name]) or aggregate[name] > config['derivative_tolerance']:
+            raise FloatingPointError('%s=%g exceeds derivative tolerance %g' %
+                                     (name, aggregate[name], config['derivative_tolerance']))
     state = jax.tree_map(lambda x: jnp.mean(x, axis=0), states)
 
     def eval_loss(p):

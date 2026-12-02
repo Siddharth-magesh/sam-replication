@@ -1,20 +1,38 @@
 {
-  "epochs": 50,
+  "epochs": 2,
+  "budget_hours": 48,
+  "derivative_tolerance": 0.001,
   "batch_size": 256,
   "local_batch_size": 32,
   "learning_rate": 0.1,
   "momentum": 0.9,
   "weight_decay": 0.0005,
   "clip_norm": 5.0,
-  "radii": [0.01, 0.025, 0.05, 0.1],
+  "radii": [
+    0.01,
+    0.05,
+    0.1
+  ],
   "reference_radius": 0.05,
   "pilot_seed": 0,
-  "confirm_seeds": [1, 2, 3],
+  "confirm_seeds": [
+    1,
+    2,
+    3
+  ],
   "validation_size": 5000,
   "split_seed": 2026,
-  "diagnostic_every": 10,
+  "diagnostic_every": 2,
   "diagnostic_size": 256,
-  "diagnostic_radii": [0.001, 0.002, 0.005, 0.01, 0.025, 0.05, 0.1],
+  "diagnostic_radii": [
+    0.001,
+    0.002,
+    0.005,
+    0.01,
+    0.025,
+    0.05,
+    0.1
+  ],
   "sharpness_radius": 0.05,
   "sharpness_steps": 10,
   "sharpness_restarts": 2,

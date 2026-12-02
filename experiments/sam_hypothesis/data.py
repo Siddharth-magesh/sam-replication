@@ -82,14 +82,14 @@ def training_batches(images, labels, split, config, seed, epoch, start=0):
     for batch in range(start, len(order) // size):
         begin = batch * size
         indices = order[begin:begin + size]
-        result = np.empty((size, 32, 32, 3), np.uint8)
-        for i, index in enumerate(indices):
-            image = images[index]
-            if flips[begin + i]:
-                image = image[:, ::-1]
-            image = np.pad(image, ((4, 4), (4, 4), (0, 0)), mode='reflect')
-            y, x = crops[begin + i]
-            result[i] = image[y:y + 32, x:x + 32]
+        batch_images = images[indices].copy()
+        flipped = flips[begin:begin + size].astype(bool)
+        batch_images[flipped] = batch_images[flipped, :, ::-1, :]
+        padded = np.pad(batch_images, ((0, 0), (4, 4), (4, 4), (0, 0)), mode='reflect')
+        offsets = crops[begin:begin + size]
+        ys = offsets[:, 0, None, None] + np.arange(32)[None, :, None]
+        xs = offsets[:, 1, None, None] + np.arange(32)[None, None, :]
+        result = padded[np.arange(size)[:, None, None], ys, xs]
         yield normalized(result, split['mean'], split['std']), labels[indices]
 
 

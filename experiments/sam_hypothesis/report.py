@@ -113,6 +113,10 @@ def create_report(output):
     if not (output / 'protocol.json').exists():
         return
     protocol = read_json(output / 'protocol.json')
+    write_json(directory / 'interpretation.json', dict(
+        scope=protocol.get('scope', 'Original protocol'), epochs=protocol['config']['epochs'],
+        note='Radius selection and paired contrasts apply only to this training horizon. '
+             'Incomplete seeds, boundary selections, and wide intervals must be reported.'))
     paired = paired_analysis(output, summaries, protocol)
     if paired.get('complete'):
         fig, ax = plt.subplots(figsize=(7, 4))
