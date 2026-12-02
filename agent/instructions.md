@@ -47,3 +47,9 @@ Default study: two epochs per run, three radii (0.01, 0.05, 0.1), pilot seed 0 a
 The `all` phase finishes the pilot, freezes validation-only radius choices automatically, and confirms them. A persisted 48-hour elapsed-wall deadline begins at study creation, includes idle time, and never resets on resume. The supervisor requests a checkpoint at the deadline and kills the worker after a 120-second grace period if needed. A stopped study is incomplete, never a positive or negative hypothesis finding. No automatic machine shutdown is performed. Use a fresh output directory, and do not start a second directory to circumvent the allocation.
 
 Augmentation is vectorized but must remain bitwise equivalent to the previous seeded crop/flip implementation. Diagnostic relative-L2 derivative discrepancies must be finite and <= 0.001 (a numerical check, not a hypothesis acceptance threshold). Existing smoke discrepancies range from 8.81e-6 to 3.64e-4; explicit stop-gradient agreement is exact.
+
+## Diagnostic memory and repair restarts
+
+Frozen-BatchNorm evaluation gradients and Hessian-vector products use sequential `lax.scan` over 32-example chunks, averaging all 256 diagnostic examples. Keep all ten Lanczos iterations and full reorthogonalization. Build diagnostic kernels once per worker; parameters, state, data and radius must remain dynamic arguments, not checkpoint-specific compiled constants. Release temporary optimizer/direction comparisons before geometric diagnostics. Training gradients remain unchanged.
+
+For a code-repair restart, use a fresh output directory and `--deadline-from results/hypothesis-budget48` to inherit the original deadline. Preserve old evidence; never merge completed runs from different source snapshots. Full-run timings observed after the first budget launch were much faster than the four-step smoke estimate; do not use that smoke extrapolation as a validated runtime estimate.

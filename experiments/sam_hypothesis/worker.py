@@ -62,7 +62,7 @@ def execute(args, run, sampler, stop_requested):
     from sam.sam_jax.models import wide_resnet
     from .data import prepare, load_split, normalized, training_batches, evaluation_batches
     from .gradients import make_step, make_eval, finite
-    from .diagnostics import diagnostic_suite
+    from .diagnostics import diagnostic_suite, make_kernels
 
     study = Path(args.output)
     protocol = read_json(study / 'protocol.json')
@@ -159,6 +159,7 @@ def execute(args, run, sampler, stop_requested):
                     accuracy_pct=100 - error, examples=int(totals['count']))
 
     step_fn = make_step(module, config, args.method)
+    diagnostic_kernels = make_kernels(module, config)
     steps_per_epoch = len(split['train']) // config['batch_size']
     if (int(optimizer.state.step) != progress['step'] or
             progress['step'] != progress['epoch'] * steps_per_epoch + progress['batch']):
@@ -231,7 +232,7 @@ def execute(args, run, sampler, stop_requested):
                 selected = split['diagnostic']
                 diagnostics = diagnostic_suite(module, optimizer, states,
                     normalized(images[selected], split['mean'], split['std']), labels[selected],
-                    config, args.seed, epoch + 1, args.rho)
+                    config, args.seed, epoch + 1, args.rho, diagnostic_kernels)
                 write_json(run / ('diagnostics-%03d.json' % (epoch + 1)), diagnostics)
                 progress['diagnostic_seconds'] += diagnostics['elapsed_seconds']
             record['current_attempt_epoch_seconds_before_checkpoint'] = time.perf_counter() - epoch_started

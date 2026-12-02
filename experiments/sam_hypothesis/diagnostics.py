@@ -31,15 +31,63 @@ def compare(core, params, state, images, labels, key, rho, tau):
         zero_gradient=bool(float(norm(g)) == 0))
 
 
-def diagnostic_suite(module, optimizer, states, images, labels, config, seed, epoch, train_rho):
+def make_kernels(module, config):
+    decay = config['weight_decay']
+    size = config['local_batch_size']
+    core = jax.jit(lambda p, s, x, y, k, r: local_gradients(
+        criterion(module, s, x, y, k, decay), p, r, True))
+
+    def composed(stop):
+        def loss(p, s, x, y, k, r):
+            local_loss = criterion(module, s, x, y, k, decay)
+            gradient = jax.grad(lambda w: local_loss(w)[0])(p)
+            perturbation = scale(unit(gradient), r)
+            if stop:
+                perturbation = jax.tree_map(jax.lax.stop_gradient, perturbation)
+            return local_loss(add(p, perturbation))[0]
+        return jax.jit(jax.grad(loss))
+
+    def eval_loss(p, state, x, y):
+        with flax.nn.stateful(state, mutable=False):
+            logits = flax.nn.Model(module, p)(x, train=False)
+        return cross_entropy(logits, y).mean()
+
+    def batches(images, labels):
+        return images.reshape((-1, size, 32, 32, 3)), labels.reshape((-1, size))
+
+    @jax.jit
+    def value_grad(p, state, images, labels):
+        def chunk(total, batch):
+            value, gradient = jax.value_and_grad(eval_loss)(p, state, *batch)
+            return (total[0] + value, add(total[1], gradient)), None
+        zero = (jnp.float32(0), jax.tree_map(jnp.zeros_like, p))
+        (value, gradient), _ = jax.lax.scan(chunk, zero, batches(images, labels))
+        count = images.shape[0] // size
+        return value / count, scale(gradient, 1.0 / count)
+
+    @jax.jit
+    def hvp(p, state, images, labels, direction):
+        def chunk(total, batch):
+            gradient = lambda w: jax.grad(eval_loss)(w, state, *batch)
+            product = jax.jvp(gradient, (p,), (direction,))[1]
+            return add(total, product), None
+        zero = jax.tree_map(jnp.zeros_like, p)
+        total, _ = jax.lax.scan(chunk, zero, batches(images, labels))
+        return scale(total, 1.0 / (images.shape[0] // size))
+
+    return core, composed(False), composed(True), value_grad, hvp
+
+
+def diagnostic_suite(module, optimizer, states, images, labels, config, seed, epoch, train_rho,
+                     kernels=None):
     started = time.perf_counter()
     params = optimizer.target.params
     tau = config['diagnostic_tau']
     size = config['local_batch_size']
     groups = config['batch_size'] // size
     key = jax.random.PRNGKey(config['split_seed'])
-    core = jax.jit(lambda p, s, x, y, k, r: local_gradients(
-        criterion(module, s, x, y, k, config['weight_decay']), p, r, True))
+    core, direct_fn, stopped_fn, eval_fn, hvp_fn = kernels or make_kernels(module, config)
+    print('Diagnostics epoch %d: radius sweep and derivative checks' % epoch, flush=True)
     rows = []
     aggregate_adv, aggregate_cr = None, None
     radii = sorted(set(config['diagnostic_radii'] + [train_rho]))
@@ -67,17 +115,9 @@ def diagnostic_suite(module, optimizer, states, images, labels, config, seed, ep
         cr_optimizer_direction_norm=float(norm(dc)))
     first_state = jax.tree_map(lambda x: x[0], states)
     first_key = jax.random.fold_in(key, 0)
-    first_loss = criterion(module, first_state, images[:size], labels[:size], first_key, config['weight_decay'])
-
-    def composed(p, stop):
-        gradient = jax.grad(lambda w: first_loss(w)[0])(p)
-        perturbation = scale(unit(gradient), train_rho)
-        if stop:
-            perturbation = jax.tree_map(jax.lax.stop_gradient, perturbation)
-        return first_loss(add(p, perturbation))[0]
-
-    direct = synchronize(jax.jit(jax.grad(lambda p: composed(p, False)))(params))
-    stopped = synchronize(jax.jit(jax.grad(lambda p: composed(p, True)))(params))
+    arguments = (params, first_state, images[:size], labels[:size], first_key, np.float32(train_rho))
+    direct = synchronize(direct_fn(*arguments))
+    stopped = synchronize(stopped_fn(*arguments))
     adv, correction, _, _, _ = synchronize(core(params, first_state, images[:size], labels[:size],
                                                first_key, np.float32(train_rho)))
     aggregate['chain_rule_agreement_relative_l2'] = float(norm(add(direct, scale(add(adv, correction), -1)))) / max(float(norm(direct)), tau)
@@ -86,19 +126,14 @@ def diagnostic_suite(module, optimizer, states, images, labels, config, seed, ep
         if not np.isfinite(aggregate[name]) or aggregate[name] > config['derivative_tolerance']:
             raise FloatingPointError('%s=%g exceeds derivative tolerance %g' %
                                      (name, aggregate[name], config['derivative_tolerance']))
+    del a, c, oa, oc, da, dc, adv, correction, direct, stopped, aggregate_adv, aggregate_cr
     state = jax.tree_map(lambda x: jnp.mean(x, axis=0), states)
 
-    def eval_loss(p):
-        # Rematerialize local evaluation batches to bound second-order activation memory.
-        def chunk(x, y):
-            with flax.nn.stateful(state, mutable=False):
-                logits = flax.nn.Model(module, p)(x, train=False)
-            return cross_entropy(logits, y).mean()
-        return sum(jax.checkpoint(chunk)(images[i:i + size], labels[i:i + size])
-                   for i in range(0, len(images), size)) / (len(images) // size)
-
-    value_grad = jax.jit(jax.value_and_grad(eval_loss))
+    # Frozen BatchNorm makes the full loss a mean of independent chunk losses.
+    value_grad = lambda p: eval_fn(p, state, images, labels)
     base, base_grad = synchronize(value_grad(params))
+    del base_grad
+    print('Diagnostics epoch %d: common-radius sharpness' % epoch, flush=True)
     radius = config['sharpness_radius']
     best = float(base)
     best_norm = 0.0
@@ -126,7 +161,8 @@ def diagnostic_suite(module, optimizer, states, images, labels, config, seed, ep
                     ascent_steps=config['sharpness_steps'], restarts=config['sharpness_restarts'])
     steps = config['lanczos_steps']
     if steps:
-        hvp = jax.jit(lambda v: jax.jvp(jax.grad(eval_loss), (params,), (v,))[1])
+        print('Diagnostics epoch %d: %d Lanczos iterations' % (epoch, steps), flush=True)
+        hvp = lambda v: hvp_fn(params, state, images, labels, v)
         leaves, structure = jax.tree_flatten(params)
         keys = jax.random.split(jax.random.fold_in(key, 999), len(leaves))
         q = unit(jax.tree_unflatten(structure, [jax.random.normal(k, x.shape) for k, x in zip(keys, leaves)]))

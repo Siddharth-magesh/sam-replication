@@ -92,6 +92,12 @@ def initialize_study(args):
         smoke=args.phase == 'smoke', selection_rule=['final validation error', 'final validation loss', 'smaller rho'],
         incomplete_batch='drop training remainder, mask evaluation padding',
         numerical_failure='stop study; no exclusion or automatic fallback', git=git_info())
+    if args.deadline_from:
+        previous = read_json(Path(args.deadline_from) / 'protocol.json')
+        protocol['deadline_unix'] = min(protocol['deadline_unix'], previous['deadline_unix'])
+        protocol['budget_predecessor'] = str(Path(args.deadline_from).resolve())
+        if protocol['deadline_unix'] <= time.time():
+            raise RuntimeError('The inherited study deadline has already expired.')
     snapshot(output, current_sources)
     write_json(path, protocol)
     return protocol
@@ -216,6 +222,7 @@ def main():
     parser.add_argument('--data-dir', default=os.environ.get('TFDS_DATA_DIR', 'data/tensorflow_datasets'))
     parser.add_argument('--config', default=str(Path(__file__).with_name('config.json')))
     parser.add_argument('--epochs', type=int)
+    parser.add_argument('--deadline-from', help='Inherit an earlier study deadline for a repair restart.')
     parser.add_argument('--include-checkpoints', action='store_true')
     args = parser.parse_args()
     args.output = str(Path(args.output).resolve())
