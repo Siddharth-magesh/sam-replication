@@ -55,15 +55,14 @@ class MemorySampler:
 def execute(args, run, sampler, stop_requested):
     study = Path(args.output)
     protocol = read_json(study / 'protocol.json')
-    from .study import jobs, run_id
+    from .study import jobs, run_id, check_sources
     if (args.method, args.rho, args.seed) not in jobs(args.phase, protocol, study):
         raise RuntimeError('This run is not part of the saved study plan.')
     if args.run_id != run_id(args.phase, args.method, args.rho, args.seed):
         raise RuntimeError('Run directory does not match its configuration.')
     if protocol['smoke'] != (args.phase == 'smoke'):
         raise RuntimeError('Smoke and research runs must use separate study directories.')
-    if sources() != protocol['sources']:
-        raise RuntimeError('Source changed after study initialization. Use a new output directory.')
+    check_sources(study, protocol)
     if args.evaluate_only:
         from .focused import evaluation_jobs
         if (args.phase, (args.method, args.rho, args.seed)) not in evaluation_jobs(study, protocol):
@@ -201,6 +200,7 @@ def execute(args, run, sampler, stop_requested):
     step_fn = make_step(module, config, args.method)
     diagnostic_kernels = make_kernels(module, config)
     first_call = True
+    trained_in_process = False
     run_started = time.perf_counter()
     try:
         while progress['epoch'] < config['epochs']:
@@ -225,6 +225,7 @@ def execute(args, run, sampler, stop_requested):
                     write_json(run / 'numerical_failure.json', dict(step=step, epoch=epoch, time=now()))
                     raise FloatingPointError('Non-finite gradient, loss, state, or optimizer; last good checkpoint retained.')
                 optimizer, states = candidate_opt, candidate_states
+                trained_in_process = True
                 metrics.update(step=step + 1, epoch=epoch + 1, batch=batch_index,
                                step_seconds=seconds, compilation_included=first_call)
                 cost_key = 'compilation_seconds' if first_call else 'training_seconds'
@@ -261,6 +262,10 @@ def execute(args, run, sampler, stop_requested):
                 steady_step_seconds_mean=float(np.mean(steady)) if steady else None,
                 evaluation_seconds=elapsed_eval)
             if epoch == 0 or (epoch + 1) % config['diagnostic_every'] == 0 or epoch + 1 == config['epochs']:
+                if trained_in_process:
+                    save()
+                    print('Checkpoint boundary: restarting before diagnostics to release training GPU memory.', flush=True)
+                    return 75
                 sampler.phase = 'diagnostics'
                 selected = split['diagnostic']
                 diagnostics = diagnostic_suite(module, optimizer, states,
@@ -275,6 +280,9 @@ def execute(args, run, sampler, stop_requested):
             save()
             write_json(run / 'epochs.json', progress['epochs'])
             print(json.dumps(record), flush=True)
+            if not trained_in_process:
+                print('Checkpoint boundary: restarting after diagnostics to release diagnostic GPU memory.', flush=True)
+                return 75
         final = progress['epochs'][-1]
         summary = dict(method=args.method, rho=args.rho, seed=args.seed, phase=args.phase,
             epochs=config['epochs'], step=progress['step'], smoke=protocol['smoke'],
@@ -316,13 +324,15 @@ def main():
         signal.signal(sig, lambda *_: stop.set())
     try:
         with MemorySampler(run / ('test-gpu_memory.jsonl' if args.evaluate_only else 'gpu_memory.jsonl')) as sampler:
-            execute(args, run, sampler, stop)
+            result = execute(args, run, sampler, stop)
     except BaseException as error:
         write_json(run / ('test-status.json' if args.evaluate_only else 'status.json'), dict(status='failed', time=now(), error=str(error),
                                            traceback=traceback.format_exc()))
         raise
     if stop.is_set():
         raise SystemExit(130)
+    if result == 75:
+        raise SystemExit(75)
 
 
 if __name__ == '__main__':

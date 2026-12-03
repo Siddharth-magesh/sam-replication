@@ -1,5 +1,7 @@
 # Progress
 
+- 2026-12-03 12:35 PST — Diagnosed the focused SAM run's epoch-20 OOM in frozen-BatchNorm diagnostic value/gradient evaluation after training reached step 3,500. Added durable checkpoint-boundary process isolation before/after diagnostic epochs, keeping all numerical kernels and diagnostic settings unchanged. Added an explicit, hash-bound operational-repair receipt for this revision so the original checkpoint/protocol/deadline can be preserved. Python 3.8 syntax and a CPU supervisor simulation passed; exit 75 relaunches the same run and records both attempts. Remote recovery verification follows deployment.
+
 - 2026-11-30 17:54 PST — Read the original JAX trainer, WideResNet, data pipeline, research evaluation plan, hardware guide, and saved replication environment. Created `codex/sam-radius-hypothesis`; preserved earlier untracked results. No commits or pushes.
 
 - 2026-11-30 18:04 PST — Implemented the shared SAM/corrected-SAM training path, deterministic split and augmentation, checkpoint/resume handling, staged radius selection, diagnostic measurements, and report export. Added isolated legacy environment setup and launch entry points. Local review and Colab notebook preparation are in progress; no GPU experiment has been run.

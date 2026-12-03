@@ -1,4 +1,5 @@
 import argparse
+import io
 import math
 import os
 from pathlib import Path
@@ -7,8 +8,9 @@ import subprocess
 import sys
 import threading
 import time
+import zipfile
 
-from .artifacts import (ROOT, append_json, bundle, digest, file_hash, git_info, now, read_json,
+from .artifacts import (ROOT, append_json, atomic_bytes, bundle, digest, file_hash, git_info, now, read_json,
                         snapshot, sources, study_lock, write_json)
 
 
@@ -57,6 +59,34 @@ def run_id(phase, method, rho, seed):
     return '%s_%s_rho-%s_seed-%d' % (phase, method, format(rho, '.8g'), seed)
 
 
+def check_sources(output, protocol, accept_repair=False):
+    current = sources()
+    if current == protocol['sources']:
+        return
+    path = output / 'operational-repair.json'
+    if path.exists():
+        repair = read_json(path)
+        if repair['protocol_hash'] == digest(protocol) and repair['sources'] == current:
+            if file_hash(output / 'operational-repair-source.zip') != repair['snapshot_sha256']:
+                raise RuntimeError('Operational repair source archive changed.')
+            return
+        raise RuntimeError('Source differs from the recorded operational repair.')
+    changed = {p for p in set(current) | set(protocol['sources']) if current.get(p) != protocol['sources'].get(p)}
+    allowed = {'experiments/sam_hypothesis/study.py', 'experiments/sam_hypothesis/worker.py'}
+    if not accept_repair or not changed <= allowed or protocol['git']['revision'] != '769f720c9c7a0a78abef24fd2b98d17e32d02258':
+        raise RuntimeError('Code changed; use a fresh study or the explicit reviewed operational repair.')
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as archive:
+        for relative in current:
+            archive.write(str(ROOT / relative), relative)
+    archive_path = output / 'operational-repair-source.zip'
+    atomic_bytes(archive_path, buffer.getvalue())
+    write_json(path, dict(protocol_hash=digest(protocol), sources=current, git=git_info(), time=now(),
+        changed_files=sorted(changed), snapshot_sha256=file_hash(archive_path),
+        reason='Isolate training and unchanged diagnostics in fresh processes at durable checkpoint boundaries; '
+               'retain original protocol, checkpoint identities, source archive and deadline.'))
+
+
 def initialize_study(args):
     config = read_json(args.config)
     focused = args.phase == 'focused'
@@ -81,8 +111,7 @@ def initialize_study(args):
     current_sources = sources()
     if path.exists():
         protocol = read_json(path)
-        if protocol['sources'] != current_sources:
-            raise RuntimeError('Code changed since this study was created. Use a new output directory.')
+        check_sources(output, protocol, args.accept_operational_repair)
         if focused != (protocol.get('workflow') == 'focused'):
             raise RuntimeError('Study workflow differs; use its original command or a fresh output directory.')
         if args.phase in ('all', 'pilot', 'smoke', 'focused') and (config != protocol['config'] or
@@ -188,66 +217,73 @@ def launch(args, protocol, evaluate_only=False):
                 completed(output, protocol, phase, (method, rho, seed))
             print('Skipping complete run:', name, flush=True)
             continue
-        remaining = protocol['deadline_unix'] - time.time()
-        if remaining <= 0:
-            raise RuntimeError('Study wall-clock budget exhausted; completed results are retained.')
-        command = [sys.executable, '-u', '-m', 'experiments.sam_hypothesis.worker',
-            '--output', str(output), '--data-dir', args.data_dir, '--run-id', name,
-            '--phase', phase, '--method', method, '--rho', str(rho), '--seed', str(seed)]
-        if evaluate_only:
-            command.append('--evaluate-only')
-        operation = 'test' if evaluate_only else 'train'
-        status_path = run / ('test-status.json' if evaluate_only else 'status.json')
-        append_json(output / 'events.jsonl', dict(time=now(), event='launch', run=name, operation=operation, command=command))
-        print('Starting: %s (%.2f hours until study deadline)' % (name, remaining / 3600), flush=True)
-        started = time.perf_counter()
-        with (run / ('test-console.log' if evaluate_only else 'console.log')).open('a', encoding='utf-8') as log:
-            process = subprocess.Popen(command, cwd=str(ROOT), stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, text=True, bufsize=1, start_new_session=True)
-            def terminate_group(sig):
-                if process.poll() is None:
-                    try:
-                        os.killpg(process.pid, sig)
-                    except ProcessLookupError:
-                        pass
-            timers = [threading.Timer(remaining, terminate_group, (signal.SIGTERM,)),
-                      threading.Timer(remaining + 120, terminate_group, (signal.SIGKILL,))]
-            for timer in timers:
-                timer.daemon = True
-                timer.start()
-            def stop(signum, frame):
-                if process.poll() is None:
-                    os.killpg(process.pid, signal.SIGTERM)
-            old = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
-            try:
-                for line in process.stdout:
-                    print(line, end='', flush=True)
-                    log.write(line)
-                    log.flush()
-                code = process.wait()
-            finally:
+        while True:
+            remaining = protocol['deadline_unix'] - time.time()
+            if remaining <= 0:
+                raise RuntimeError('Study wall-clock budget exhausted; completed results are retained.')
+            command = [sys.executable, '-u', '-m', 'experiments.sam_hypothesis.worker',
+                '--output', str(output), '--data-dir', args.data_dir, '--run-id', name,
+                '--phase', phase, '--method', method, '--rho', str(rho), '--seed', str(seed)]
+            if evaluate_only:
+                command.append('--evaluate-only')
+            operation = 'test' if evaluate_only else 'train'
+            status_path = run / ('test-status.json' if evaluate_only else 'status.json')
+            append_json(output / 'events.jsonl', dict(time=now(), event='launch', run=name, operation=operation, command=command))
+            print('Starting: %s (%.2f hours until study deadline)' % (name, remaining / 3600), flush=True)
+            started = time.perf_counter()
+            with (run / ('test-console.log' if evaluate_only else 'console.log')).open('a', encoding='utf-8') as log:
+                process = subprocess.Popen(command, cwd=str(ROOT), stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, text=True, bufsize=1, start_new_session=True)
+                def terminate_group(sig):
+                    if process.poll() is None:
+                        try:
+                            os.killpg(process.pid, sig)
+                        except ProcessLookupError:
+                            pass
+                timers = [threading.Timer(remaining, terminate_group, (signal.SIGTERM,)),
+                          threading.Timer(remaining + 120, terminate_group, (signal.SIGKILL,))]
                 for timer in timers:
-                    timer.cancel()
-                if process.poll() is None:
-                    terminate_group(signal.SIGTERM)
-                    try:
-                        process.wait(timeout=120)
-                    except subprocess.TimeoutExpired:
-                        terminate_group(signal.SIGKILL)
-                        process.wait()
-                for sig, handler in old.items():
-                    signal.signal(sig, handler)
-        append_json(output / 'events.jsonl', dict(time=now(), event='exit', run=name, returncode=code,
-                                                operation=operation, attempt_wall_seconds=time.perf_counter() - started))
-        if code:
-            if not status_path.exists() or read_json(status_path)['status'] == 'running':
-                write_json(status_path, dict(status='failed', returncode=code, time=now()))
-            raise RuntimeError('Run failed or interrupted: %s. Same command resumes saved progress.' % name)
-        if not status_path.exists() or read_json(status_path)['status'] != 'complete':
-            raise RuntimeError('Worker exited without completing %s: %s' % (operation, name))
-        from .report import create_report
-        create_report(output)
-        print('Updated bundle:', bundle(output), flush=True)
+                    timer.daemon = True
+                    timer.start()
+                def stop(signum, frame):
+                    if process.poll() is None:
+                        os.killpg(process.pid, signal.SIGTERM)
+                old = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
+                try:
+                    for line in process.stdout:
+                        print(line, end='', flush=True)
+                        log.write(line)
+                        log.flush()
+                    code = process.wait()
+                finally:
+                    for timer in timers:
+                        timer.cancel()
+                    if process.poll() is None:
+                        terminate_group(signal.SIGTERM)
+                        try:
+                            process.wait(timeout=120)
+                        except subprocess.TimeoutExpired:
+                            terminate_group(signal.SIGKILL)
+                            process.wait()
+                    for sig, handler in old.items():
+                        signal.signal(sig, handler)
+            append_json(output / 'events.jsonl', dict(time=now(), event='exit', run=name, returncode=code,
+                                                    operation=operation, attempt_wall_seconds=time.perf_counter() - started))
+            if code == 75:
+                if not (run / 'checkpoint.msgpack').exists():
+                    raise RuntimeError('Boundary restart has no durable checkpoint.')
+                append_json(output / 'events.jsonl', dict(time=now(), event='checkpoint_restart', run=name))
+                continue
+            if code:
+                if not status_path.exists() or read_json(status_path)['status'] == 'running':
+                    write_json(status_path, dict(status='failed', returncode=code, time=now()))
+                raise RuntimeError('Run failed or interrupted: %s. Same command resumes saved progress.' % name)
+            if not status_path.exists() or read_json(status_path)['status'] != 'complete':
+                raise RuntimeError('Worker exited without completing %s: %s' % (operation, name))
+            from .report import create_report
+            create_report(output)
+            print('Updated bundle:', bundle(output), flush=True)
+            break
 
 
 def main():
@@ -259,6 +295,8 @@ def main():
     parser.add_argument('--epochs', type=int)
     parser.add_argument('--deadline-from', help='Inherit an earlier study deadline for a repair restart.')
     parser.add_argument('--include-checkpoints', action='store_true')
+    parser.add_argument('--accept-operational-repair', action='store_true',
+                        help='Record the reviewed process-isolation repair for the existing focused study.')
     args = parser.parse_args()
     args.config = args.config or str(Path(__file__).with_name('focused50.json' if args.phase == 'focused' else 'config.json'))
     args.output = args.output or ('results/hypothesis-focused50-seed0' if args.phase == 'focused' else 'results/hypothesis')

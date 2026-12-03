@@ -77,6 +77,10 @@ Augmentation is vectorized but must remain bitwise equivalent to the previous se
 
 ## Diagnostic memory and repair restarts
 
+The focused 50-epoch run exposed an epoch-20 diagnostic OOM with the long-lived training executable present. Workers now checkpoint and exit with code 75 before expensive diagnostics; the supervisor resumes the same run in a fresh process. After diagnostics and the epoch checkpoint, another code-75 restart releases diagnostic allocations before training continues. Numerical kernels, diagnostic strength, seeds and schedules are unchanged. Boundary attempts are logged and remain inside the original deadline.
+
+For the reviewed repair of revision `769f720`, `focused --accept-operational-repair` records a separate operational repair receipt/source archive while retaining the original protocol, source archive, checkpoint identities and deadline. Only changes to `study.py` and `worker.py` are eligible; other source changes are rejected. Subsequent resumes require the exact recorded repair sources. This explicit operational exception does not permit resuming a different numerical method or configuration.
+
 Frozen-BatchNorm evaluation gradients and Hessian-vector products use sequential `lax.scan` over 32-example chunks, averaging all 256 diagnostic examples. Keep all ten Lanczos iterations and full reorthogonalization. Build diagnostic kernels once per worker; parameters, state, data and radius must remain dynamic arguments, not checkpoint-specific compiled constants. Release temporary optimizer/direction comparisons before geometric diagnostics. Training gradients remain unchanged.
 
 For a code-repair restart, use a fresh output directory and `--deadline-from results/hypothesis-budget48` to inherit the original deadline. Preserve old evidence; never merge completed runs from different source snapshots. Full-run timings observed after the first budget launch were much faster than the four-step smoke estimate; do not use that smoke extrapolation as a validated runtime estimate.
