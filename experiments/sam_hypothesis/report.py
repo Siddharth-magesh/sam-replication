@@ -44,6 +44,25 @@ def paired_analysis(output, summaries, protocol):
         return {}
     selected = read_json(output / 'selection.json')['selected']
     config = protocol['config']
+    if protocol.get('workflow') == 'focused':
+        lookup = {(s['method'], s['rho']): s for s in summaries}
+        rows = []
+        for comparison, rho in (('shared_radius', config['reference_radius']), ('cr_selected_radius', selected['cr'])):
+            sam, cr = lookup.get(('sam', rho)), lookup.get(('cr', rho))
+            if sam is None or cr is None:
+                continue
+            row = dict(comparison=comparison, rho=rho, seed=config['pilot_seed'])
+            for split in ('validation', 'test'):
+                if split in sam and split in cr:
+                    row.update({split + '_sam_error_pct': sam[split]['error_pct'],
+                        split + '_cr_error_pct': cr[split]['error_pct'],
+                        split + '_cr_minus_sam_pp': cr[split]['error_pct'] - sam[split]['error_pct']})
+            rows.append(row)
+        write_csv(output / 'report' / 'exploratory_comparisons.csv', rows)
+        write_json(output / 'report' / 'exploratory_comparisons.json', dict(comparisons=rows,
+            scope=protocol['scope'], note='Single seed; no confidence interval. SAM is matched to the CR-selected radius, '
+                'not independently tuned. Equal selected/reference radii reuse the same runs.'))
+        return {}
     lookup = {(s['method'], s['rho'], s['seed']): s for s in summaries
               if s['phase'] == 'confirm' and 'test' in s}
     rows, contrasts = [], {}
@@ -75,6 +94,7 @@ def paired_analysis(output, summaries, protocol):
 
 def create_report(output):
     output = Path(output)
+    protocol = read_json(output / 'protocol.json') if (output / 'protocol.json').exists() else None
     directory = output / 'report'
     directory.mkdir(exist_ok=True)
     summaries, grid, curves, local, geometry, aggregate, statuses, ritz = [], [], [], [], [], [], [], []
@@ -85,7 +105,10 @@ def create_report(output):
         metadata = {key: identity.get(key) for key in ('method', 'rho', 'seed', 'phase')}
         metadata['run'] = run.name
         status = read_json(run / 'status.json') if (run / 'status.json').exists() else {'status': 'not_started'}
-        statuses.append(dict(metadata, **flatten(status)))
+        status_row = dict(metadata, **flatten(status))
+        if (run / 'test-status.json').exists():
+            status_row.update(flatten(read_json(run / 'test-status.json'), 'test_'))
+        statuses.append(status_row)
         rows = read_rows(run / 'steps.jsonl')
         write_csv(run / 'steps.csv', rows)
         epochs = read_json(run / 'epochs.json') if (run / 'epochs.json').exists() else []
@@ -104,6 +127,12 @@ def create_report(output):
                 ritz.append(dict(metadata, epoch=record['geometry']['epoch'], index=index, eigenvalue=value))
         if status['status'] == 'complete' and (run / 'summary.json').exists():
             summary = read_json(run / 'summary.json')
+            if protocol and protocol.get('workflow') == 'focused':
+                from .focused import read_test
+                test = read_test(output, protocol, run)
+                if test is not None:
+                    summary['test'] = test['test']
+                    summary['costs']['test_evaluation_seconds'] = test['test_evaluation_seconds']
             summaries.append(summary)
             grid.append(dict(run=run.name, **flatten(summary)))
     for name, rows in (('runs', grid), ('status', statuses), ('epochs', curves),
@@ -112,11 +141,13 @@ def create_report(output):
         write_csv(directory / (name + '.csv'), rows)
     if not (output / 'protocol.json').exists():
         return
-    protocol = read_json(output / 'protocol.json')
     write_json(directory / 'interpretation.json', dict(
         scope=protocol.get('scope', 'Original protocol'), epochs=protocol['config']['epochs'],
-        note='Radius selection and paired contrasts apply only to this training horizon. '
-             'Incomplete seeds, boundary selections, and wide intervals must be reported.'))
+        note=('Exploratory seed-0 CR radius selection; matched SAM is not an independent radius search. '
+              'Report boundary selections and do not infer multi-seed significance.'
+              if protocol.get('workflow') == 'focused' else
+              'Radius selection and paired contrasts apply only to this training horizon. '
+              'Incomplete seeds, boundary selections, and wide intervals must be reported.')))
     paired = paired_analysis(output, summaries, protocol)
     if paired.get('complete'):
         fig, ax = plt.subplots(figsize=(7, 4))
@@ -129,10 +160,14 @@ def create_report(output):
                ylabel='Percentage points (paired 95% t interval)')
         save(fig, directory, 'paired_comparison')
     write_json(directory / 'costs.json', dict(
+        completed_training_core_seconds=sum(s['costs']['training_seconds'] + s['costs']['compilation_seconds']
+                                            for s in summaries),
+        completed_diagnostic_seconds=sum(s['costs']['diagnostic_seconds'] for s in summaries),
         completed_pilot_core_seconds=sum(s['costs']['training_seconds'] + s['costs']['compilation_seconds']
                                          for s in summaries if s['phase'] == 'pilot'),
         completed_pilot_diagnostic_seconds=sum(s['costs']['diagnostic_seconds']
                                                for s in summaries if s['phase'] == 'pilot'),
+        completed_test_evaluation_seconds=sum(s['costs'].get('test_evaluation_seconds', 0) for s in summaries),
         all_finished_attempt_wall_seconds=sum(e.get('attempt_wall_seconds', 0)
                                               for e in read_rows(output / 'events.jsonl') if e['event'] == 'exit'),
         note='Completed accepted steps only; per-attempt events and logs retain failed/replayed work.'))

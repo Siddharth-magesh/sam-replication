@@ -53,17 +53,6 @@ class MemorySampler:
 
 
 def execute(args, run, sampler, stop_requested):
-    environment = initialize()
-    import flax
-    from flax import serialization
-    import jax
-    import jax.numpy as jnp
-    import numpy as np
-    from sam.sam_jax.models import wide_resnet
-    from .data import prepare, load_split, normalized, training_batches, evaluation_batches
-    from .gradients import make_step, make_eval, finite
-    from .diagnostics import diagnostic_suite, make_kernels
-
     study = Path(args.output)
     protocol = read_json(study / 'protocol.json')
     from .study import jobs, run_id
@@ -75,6 +64,21 @@ def execute(args, run, sampler, stop_requested):
         raise RuntimeError('Smoke and research runs must use separate study directories.')
     if sources() != protocol['sources']:
         raise RuntimeError('Source changed after study initialization. Use a new output directory.')
+    if args.evaluate_only:
+        from .focused import evaluation_jobs
+        if (args.phase, (args.method, args.rho, args.seed)) not in evaluation_jobs(study, protocol):
+            raise RuntimeError('Checkpoint is not in the frozen test evaluation plan.')
+    environment = initialize()
+    import flax
+    from flax import serialization
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from sam.sam_jax.models import wide_resnet
+    from .data import prepare, load_split, normalized, training_batches, evaluation_batches
+    from .gradients import make_step, make_eval, finite
+    from .diagnostics import diagnostic_suite, make_kernels
+
     config = protocol['config']
     environment_contract = {name: environment[name] for name in ('python', 'packages', 'cuda_packages', 'pip_freeze', 'env')}
     environment_path = study / 'environment_contract.json'
@@ -97,13 +101,15 @@ def execute(args, run, sampler, stop_requested):
     if manifest.exists():
         if read_json(manifest)['identity'] != identity:
             raise RuntimeError('Run identity differs; refusing to mix outputs or resume.')
-        if read_json(run / 'status.json').get('status') == 'complete':
+        if not args.evaluate_only and read_json(run / 'status.json').get('status') == 'complete':
             print('Already complete:', run, flush=True)
             return
     else:
         write_json(manifest, dict(identity=identity, created=now()))
-    write_json(run / 'environment.json', environment)
-    write_json(run / 'status.json', dict(status='running', time=now(), pid=os.getpid()))
+    if not args.evaluate_only:
+        write_json(run / 'environment.json', environment)
+    status_path = run / ('test-status.json' if args.evaluate_only else 'status.json')
+    write_json(status_path, dict(status='running', time=now(), pid=os.getpid()))
     module = wide_resnet.WideResnet.partial(blocks_per_group=4, channel_multiplier=10, num_outputs=10)
     with flax.nn.stateful() as initial_state:
         with flax.nn.stochastic(jax.random.PRNGKey(0)):
@@ -118,7 +124,12 @@ def execute(args, run, sampler, stop_requested):
         architecture='authors WideResnet28x10', batchnorm='separate local states; retain first pass')
     if (run / 'initialization.json').exists() and read_json(run / 'initialization.json') != initialization:
         raise RuntimeError('Seeded initialization changed since this run was created.')
-    write_json(run / 'initialization.json', initialization)
+    if protocol.get('workflow') == 'focused':
+        reference = study / 'runs' / run_id('pilot', 'sam', config['reference_radius'], config['pilot_seed']) / 'initialization.json'
+        if reference.exists() and read_json(reference)['params_sha256'] != initialization['params_sha256']:
+            raise RuntimeError('Focused configurations must use identical initial parameters.')
+    if not args.evaluate_only:
+        write_json(run / 'initialization.json', initialization)
     checkpoint = run / 'checkpoint.msgpack'
     progress = dict(epoch=0, batch=0, step=0, epochs=[], current=[],
                     training_seconds=0.0, compilation_seconds=0.0, evaluation_seconds=0.0,
@@ -130,8 +141,9 @@ def execute(args, run, sampler, stop_requested):
         optimizer = serialization.from_state_dict(optimizer, restored['optimizer'])
         states = serialization.from_state_dict(states, restored['states'])
         progress = json.loads(restored['progress'])
-    reconcile_steps(run / 'steps.jsonl', progress['step'])
-    write_json(run / 'epochs.json', progress['epochs'])
+    if not args.evaluate_only:
+        reconcile_steps(run / 'steps.jsonl', progress['step'])
+        write_json(run / 'epochs.json', progress['epochs'])
 
     def save():
         start = time.perf_counter()
@@ -149,6 +161,8 @@ def execute(args, run, sampler, stop_requested):
         totals = dict(loss_sum=0.0, errors=0.0, count=0.0)
         mean_state = jax.tree_map(lambda x: jnp.mean(x, axis=0), states)
         for bx, by, mask in evaluation_batches(xs, ys, indices, split, config['eval_batch_size']):
+            if stop_requested.is_set():
+                raise InterruptedError('Evaluation interrupted; resume with the same study command.')
             values = synchronize(evaluate(optimizer.target.params, mean_state, bx, by, mask))
             for name in totals:
                 totals[name] += float(values[name])
@@ -158,8 +172,6 @@ def execute(args, run, sampler, stop_requested):
         return dict(loss=totals['loss_sum'] / totals['count'], error_pct=error,
                     accuracy_pct=100 - error, examples=int(totals['count']))
 
-    step_fn = make_step(module, config, args.method)
-    diagnostic_kernels = make_kernels(module, config)
     steps_per_epoch = len(split['train']) // config['batch_size']
     if (int(optimizer.state.step) != progress['step'] or
             progress['step'] != progress['epoch'] * steps_per_epoch + progress['batch']):
@@ -167,6 +179,27 @@ def execute(args, run, sampler, stop_requested):
     if not bool(synchronize(finite((optimizer, states)))):
         raise FloatingPointError('Checkpoint contains non-finite state.')
     total_steps = steps_per_epoch * config['epochs']
+    if args.evaluate_only:
+        if progress['epoch'] != config['epochs'] or progress['step'] != total_steps or progress['batch'] != 0:
+            raise RuntimeError('Test evaluation requires the final full-horizon checkpoint.')
+        summary = read_json(run / 'summary.json')
+        checkpoint_hash = file_hash(checkpoint)
+        if checkpoint_hash != summary['checkpoint_sha256']:
+            raise RuntimeError('Final checkpoint differs from the frozen training summary.')
+        sampler.phase = 'test_evaluation'
+        started = time.perf_counter()
+        test_images, test_labels = load_split(args.data_dir, 'test')
+        metrics = evaluation(test_images, test_labels, np.arange(len(test_labels)))
+        write_json(run / 'test.json', dict(protocol_hash=digest(protocol),
+            selection_hash=file_hash(study / 'selection.json'), summary_hash=file_hash(run / 'summary.json'),
+            checkpoint_sha256=checkpoint_hash, test=metrics,
+            test_evaluation_seconds=time.perf_counter() - started, evaluated=now(),
+            sampled_process_peak_memory_mib=dict(sampler.peaks)))
+        write_json(status_path, dict(status='complete', time=now(), step=progress['step']))
+        print(json.dumps(dict(run=args.run_id, test=metrics)), flush=True)
+        return
+    step_fn = make_step(module, config, args.method)
+    diagnostic_kernels = make_kernels(module, config)
     first_call = True
     run_started = time.perf_counter()
     try:
@@ -270,7 +303,8 @@ def main():
     parser.add_argument('--output', required=True)
     parser.add_argument('--data-dir', required=True)
     parser.add_argument('--run-id', required=True)
-    parser.add_argument('--phase', choices=['pilot', 'confirm', 'smoke'], required=True)
+    parser.add_argument('--phase', choices=['pilot', 'confirm', 'smoke', 'matched'], required=True)
+    parser.add_argument('--evaluate-only', action='store_true')
     parser.add_argument('--method', choices=['sam', 'cr'], required=True)
     parser.add_argument('--rho', type=float, required=True)
     parser.add_argument('--seed', type=int, required=True)
@@ -281,10 +315,10 @@ def main():
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
     try:
-        with MemorySampler(run / 'gpu_memory.jsonl') as sampler:
+        with MemorySampler(run / ('test-gpu_memory.jsonl' if args.evaluate_only else 'gpu_memory.jsonl')) as sampler:
             execute(args, run, sampler, stop)
     except BaseException as error:
-        write_json(run / 'status.json', dict(status='failed', time=now(), error=str(error),
+        write_json(run / ('test-status.json' if args.evaluate_only else 'status.json'), dict(status='failed', time=now(), error=str(error),
                                            traceback=traceback.format_exc()))
         raise
     if stop.is_set():

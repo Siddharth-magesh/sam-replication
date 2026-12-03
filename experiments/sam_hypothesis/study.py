@@ -59,6 +59,7 @@ def run_id(phase, method, rho, seed):
 
 def initialize_study(args):
     config = read_json(args.config)
+    focused = args.phase == 'focused'
     if args.epochs is not None:
         if args.phase != 'smoke':
             raise ValueError('--epochs is a smoke override only; edit the frozen config for a new study.')
@@ -72,6 +73,9 @@ def initialize_study(args):
         config['lanczos_steps'] = 3
         config['diagnostic_radii'] = [0.005, 0.01, 0.05]
     validate(config)
+    if focused:
+        from .focused import validate as validate_focused
+        validate_focused(config)
     output = Path(args.output)
     path = output / 'protocol.json'
     current_sources = sources()
@@ -79,12 +83,16 @@ def initialize_study(args):
         protocol = read_json(path)
         if protocol['sources'] != current_sources:
             raise RuntimeError('Code changed since this study was created. Use a new output directory.')
-        if args.phase in ('all', 'pilot', 'smoke') and (config != protocol['config'] or
+        if focused != (protocol.get('workflow') == 'focused'):
+            raise RuntimeError('Study workflow differs; use its original command or a fresh output directory.')
+        if args.phase in ('all', 'pilot', 'smoke', 'focused') and (config != protocol['config'] or
                                                protocol['smoke'] != (args.phase == 'smoke')):
             raise RuntimeError('Configuration changed; use a new study directory.')
         return protocol
-    if args.phase not in ('all', 'pilot', 'smoke'):
+    if args.phase not in ('all', 'pilot', 'smoke', 'focused'):
         raise RuntimeError('Start the pilot before freezing or confirming.')
+    if output.exists() and any(p.name != '.study.lock' for p in output.iterdir()):
+        raise RuntimeError('Output contains files without a protocol; choose a fresh study directory.')
     output.mkdir(parents=True, exist_ok=True)
     protocol = dict(schema_version=2, created=now(), config=config, sources=current_sources,
         deadline_unix=time.time() + 3600 * config['budget_hours'],
@@ -92,6 +100,10 @@ def initialize_study(args):
         smoke=args.phase == 'smoke', selection_rule=['final validation error', 'final validation loss', 'smaller rho'],
         incomplete_batch='drop training remainder, mask evaluation padding',
         numerical_failure='stop study; no exclusion or automatic fallback', git=git_info())
+    if focused:
+        from .focused import SCOPE
+        protocol.update(schema_version=3, workflow='focused', scope=SCOPE,
+                        test_policy='Evaluate all final checkpoints only after CR selection and matched SAM training.')
     if args.deadline_from:
         previous = read_json(Path(args.deadline_from) / 'protocol.json')
         protocol['deadline_unix'] = min(protocol['deadline_unix'], previous['deadline_unix'])
@@ -137,6 +149,13 @@ def freeze(output, protocol):
 
 def jobs(phase, protocol, output):
     config = protocol['config']
+    if protocol.get('workflow') == 'focused':
+        from .focused import initial_jobs, matched_jobs
+        if phase == 'pilot':
+            return initial_jobs(config)
+        if phase == 'matched':
+            return matched_jobs(output, protocol)
+        raise ValueError('Unsupported phase for the focused study: ' + phase)
     if phase in ('pilot', 'smoke'):
         order = [config['reference_radius']] + [r for r in config['radii'] if r != config['reference_radius']]
         return [(method, rho, config['pilot_seed']) for rho in order for method in ('sam', 'cr')]
@@ -150,13 +169,23 @@ def jobs(phase, protocol, output):
             for rho in sorted(set([config['reference_radius'], selection['selected'][method]]))]
 
 
-def launch(args, protocol):
+def launch(args, protocol, evaluate_only=False):
     output = Path(args.output)
-    for method, rho, seed in jobs(args.phase, protocol, output):
-        name = run_id(args.phase, method, rho, seed)
+    plan = [(args.phase, job) for job in jobs(args.phase, protocol, output)] if not evaluate_only else None
+    if evaluate_only:
+        from .focused import evaluation_jobs, read_test
+        plan = evaluation_jobs(output, protocol)
+    for phase, (method, rho, seed) in plan:
+        name = run_id(phase, method, rho, seed)
         run = output / 'runs' / name
         run.mkdir(parents=True, exist_ok=True)
-        if (run / 'status.json').exists() and read_json(run / 'status.json')['status'] == 'complete':
+        if evaluate_only and read_test(output, protocol, run) is not None:
+            print('Skipping complete test evaluation:', name, flush=True)
+            continue
+        if not evaluate_only and (run / 'status.json').exists() and read_json(run / 'status.json')['status'] == 'complete':
+            if protocol.get('workflow') == 'focused':
+                from .focused import completed
+                completed(output, protocol, phase, (method, rho, seed))
             print('Skipping complete run:', name, flush=True)
             continue
         remaining = protocol['deadline_unix'] - time.time()
@@ -164,11 +193,15 @@ def launch(args, protocol):
             raise RuntimeError('Study wall-clock budget exhausted; completed results are retained.')
         command = [sys.executable, '-u', '-m', 'experiments.sam_hypothesis.worker',
             '--output', str(output), '--data-dir', args.data_dir, '--run-id', name,
-            '--phase', args.phase, '--method', method, '--rho', str(rho), '--seed', str(seed)]
-        append_json(output / 'events.jsonl', dict(time=now(), event='launch', run=name, command=command))
+            '--phase', phase, '--method', method, '--rho', str(rho), '--seed', str(seed)]
+        if evaluate_only:
+            command.append('--evaluate-only')
+        operation = 'test' if evaluate_only else 'train'
+        status_path = run / ('test-status.json' if evaluate_only else 'status.json')
+        append_json(output / 'events.jsonl', dict(time=now(), event='launch', run=name, operation=operation, command=command))
         print('Starting: %s (%.2f hours until study deadline)' % (name, remaining / 3600), flush=True)
         started = time.perf_counter()
-        with (run / 'console.log').open('a', encoding='utf-8') as log:
+        with (run / ('test-console.log' if evaluate_only else 'console.log')).open('a', encoding='utf-8') as log:
             process = subprocess.Popen(command, cwd=str(ROOT), stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, text=True, bufsize=1, start_new_session=True)
             def terminate_group(sig):
@@ -205,11 +238,13 @@ def launch(args, protocol):
                 for sig, handler in old.items():
                     signal.signal(sig, handler)
         append_json(output / 'events.jsonl', dict(time=now(), event='exit', run=name, returncode=code,
-                                                attempt_wall_seconds=time.perf_counter() - started))
+                                                operation=operation, attempt_wall_seconds=time.perf_counter() - started))
         if code:
-            if not (run / 'status.json').exists() or read_json(run / 'status.json')['status'] == 'running':
-                write_json(run / 'status.json', dict(status='failed', returncode=code, time=now()))
+            if not status_path.exists() or read_json(status_path)['status'] == 'running':
+                write_json(status_path, dict(status='failed', returncode=code, time=now()))
             raise RuntimeError('Run failed or interrupted: %s. Same command resumes saved progress.' % name)
+        if not status_path.exists() or read_json(status_path)['status'] != 'complete':
+            raise RuntimeError('Worker exited without completing %s: %s' % (operation, name))
         from .report import create_report
         create_report(output)
         print('Updated bundle:', bundle(output), flush=True)
@@ -217,14 +252,16 @@ def launch(args, protocol):
 
 def main():
     parser = argparse.ArgumentParser(description='Controlled legacy-JAX SAM radius experiment.')
-    parser.add_argument('phase', choices=['all', 'pilot', 'freeze', 'confirm', 'smoke', 'report', 'bundle'])
-    parser.add_argument('--output', default='results/hypothesis')
+    parser.add_argument('phase', choices=['all', 'pilot', 'freeze', 'confirm', 'smoke', 'focused', 'report', 'bundle'])
+    parser.add_argument('--output')
     parser.add_argument('--data-dir', default=os.environ.get('TFDS_DATA_DIR', 'data/tensorflow_datasets'))
-    parser.add_argument('--config', default=str(Path(__file__).with_name('config.json')))
+    parser.add_argument('--config')
     parser.add_argument('--epochs', type=int)
     parser.add_argument('--deadline-from', help='Inherit an earlier study deadline for a repair restart.')
     parser.add_argument('--include-checkpoints', action='store_true')
     args = parser.parse_args()
+    args.config = args.config or str(Path(__file__).with_name('focused50.json' if args.phase == 'focused' else 'config.json'))
+    args.output = args.output or ('results/hypothesis-focused50-seed0' if args.phase == 'focused' else 'results/hypothesis')
     args.output = str(Path(args.output).resolve())
     args.data_dir = str(Path(args.data_dir).resolve())
     output = Path(args.output)
@@ -239,7 +276,15 @@ def main():
             return
         protocol = initialize_study(args)
         try:
-            if args.phase == 'all':
+            if args.phase == 'focused':
+                from .focused import freeze as freeze_focused
+                args.phase = 'pilot'
+                launch(args, protocol)
+                print(freeze_focused(output, protocol), flush=True)
+                args.phase = 'matched'
+                launch(args, protocol)
+                launch(args, protocol, evaluate_only=True)
+            elif args.phase == 'all':
                 args.phase = 'pilot'
                 launch(args, protocol)
                 print(freeze(output, protocol), flush=True)
