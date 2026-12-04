@@ -1,0 +1,5 @@
+{
+  "epochs": 2,
+  "note": "Radius selection and paired contrasts apply only to this training horizon. Incomplete seeds, boundary selections, and wide intervals must be reported.",
+  "scope": "Short-horizon radius calibration; not a converged generalization replication."
+}

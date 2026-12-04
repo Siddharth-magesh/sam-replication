@@ -9,3 +9,17 @@ results/colab-smoke*.zip*
 __pycache__/
 *.pyc
 .ipynb_checkpoints/
+
+experimental_results/
+
+# Publish completed study reports; keep raw experiments excluded.
+!results/hypothesis_chain_rule_radius_2epoch/
+!results/hypothesis_chain_rule_radius_50epoch/
+results/**/*.log
+results/**/*.aux
+results/**/*.out
+results/**/*.synctex.gz
+results/**/*.msgpack
+results/**/*.zip
+results/**/*.tar
+results/**/*.tar.gz
